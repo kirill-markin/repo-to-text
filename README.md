@@ -1,5 +1,12 @@
 # Repository to Text Conversion: repo-to-text command
 
+> [!WARNING]
+> **Please don’t use `repo-to-text` to flatten your entire repo and paste it into an AI chat or coding agent as one giant prompt.**
+>
+> Give your coding agent access to the repo so it can search the tree, follow references, and open the files it needs. If it keeps getting lost, make the repo easier to navigate. A giant dump makes the model wade through irrelevant code, burns tokens, and can give you worse answers.
+>
+> I’m keeping this little experiment up because it somehow got a lot of GitHub stars. Seriously, why are you all starring this? 😅
+
 `repo-to-text` converts a directory's structure and contents into a single text file. Run it from the terminal to generate a formatted text representation that includes the directory tree and file contents. This makes it easy to share code with LLMs for development and debugging.
 
 ## Quick Start
