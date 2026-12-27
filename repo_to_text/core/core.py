@@ -22,7 +22,8 @@ class TreeNode(NamedTuple):
 def get_tree_structure(
         path: str = '.',
         gitignore_spec: Optional[PathSpec] = None,
-        tree_and_content_ignore_spec: Optional[PathSpec] = None
+        tree_and_content_ignore_spec: Optional[PathSpec] = None,
+        use_gitignore: Optional[bool] = None
     ) -> str:
     """Generate the tree lines below the root `.` line, without a trailing newline.
 
@@ -30,8 +31,19 @@ def get_tree_structure(
     `path -> target` and never followed.
     """
     logging.debug('Generating tree structure for path: %s', path)
+    if use_gitignore is None:
+        use_gitignore = _use_gitignore_setting(path)
+    root_specs: List[Tuple[str, PathSpec]] = (
+        [('', gitignore_spec)] if gitignore_spec is not None else []
+    )
     nodes = _build_tree_nodes(
-        path, '', os.listdir(path), gitignore_spec, tree_and_content_ignore_spec
+        path,
+        '',
+        os.listdir(path),
+        gitignore_spec,
+        tree_and_content_ignore_spec,
+        root_specs,
+        use_gitignore,
     )
     return '\n'.join(_render_tree_lines(nodes, ''))
 
@@ -40,9 +52,12 @@ def _build_tree_nodes(
         relative_directory: str,
         names: List[str],
         gitignore_spec: Optional[PathSpec],
-        tree_and_content_ignore_spec: Optional[PathSpec]
+        tree_and_content_ignore_spec: Optional[PathSpec],
+        gitignore_specs: List[Tuple[str, PathSpec]],
+        use_gitignore: bool,
     ) -> List[TreeNode]:
     """Build kept tree nodes for the entries of one directory."""
+    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     nodes: List[TreeNode] = []
     for name in sorted(names, key=lambda entry: (entry.lower(), entry)):
         full_path = os.path.join(directory, name)
@@ -52,7 +67,8 @@ def _build_tree_nodes(
             relative_path,
             gitignore_spec,
             None,
-            tree_and_content_ignore_spec
+            tree_and_content_ignore_spec,
+            gitignore_specs=gitignore_specs,
         ):
             continue
 
@@ -67,12 +83,19 @@ def _build_tree_nodes(
                 logging.warning('Cannot open directory %s: %s', full_path, err)
                 nodes.append(TreeNode(f'{label}  [error opening dir]', []))
                 continue
+            child_specs = list(gitignore_specs)
+            if use_gitignore:
+                dir_gitignore = _load_directory_gitignore(full_path)
+                if dir_gitignore is not None:
+                    child_specs.append((relative_path, dir_gitignore))
             children = _build_tree_nodes(
                 full_path,
                 relative_path,
                 child_names,
                 gitignore_spec,
-                tree_and_content_ignore_spec
+                tree_and_content_ignore_spec,
+                child_specs,
+                use_gitignore,
             )
             if children:
                 nodes.append(TreeNode(label, children))
@@ -104,6 +127,55 @@ def _render_tree_lines(nodes: List[TreeNode], prefix: str) -> List[str]:
             _render_tree_lines(node.children, prefix + ('    ' if is_last else '│   '))
         )
     return lines
+
+def _use_gitignore_setting(path: str) -> bool:
+    """Return whether .gitignore loading is enabled in .repo-to-text-settings.yaml."""
+    repo_settings_path = os.path.join(path, '.repo-to-text-settings.yaml')
+    if not os.path.exists(repo_settings_path):
+        return True
+    try:
+        with open(repo_settings_path, 'r', encoding='utf-8') as f:
+            settings = yaml.safe_load(f)
+    except OSError as err:
+        logging.warning('Cannot read settings file %s: %s', repo_settings_path, err)
+        return True
+    if isinstance(settings, dict):
+        return bool(settings.get('gitignore-import-and-ignore', True))
+    return True
+
+def _load_directory_gitignore(directory: str) -> Optional[PathSpec]:
+    """Load a .gitignore file directly inside `directory`, if present."""
+    gitignore_path = os.path.join(directory, '.gitignore')
+    if not os.path.isfile(gitignore_path):
+        return None
+    logging.debug('Loading .gitignore from path: %s', gitignore_path)
+    try:
+        with open(gitignore_path, 'r', encoding='utf-8', errors='replace') as f:
+            return pathspec.GitIgnoreSpec.from_lines(f)
+    except OSError as err:
+        logging.warning('Cannot read .gitignore %s: %s', gitignore_path, err)
+        return None
+
+def _matches_gitignore_specs(
+    relative_path: str,
+    gitignore_specs: List[Tuple[str, PathSpec]],
+) -> bool:
+    """Evaluate stacked (prefix, spec) .gitignore rules from root to child."""
+    ignored = False
+    for prefix, spec in gitignore_specs:
+        if prefix:
+            if not relative_path.startswith(prefix + '/'):
+                continue
+            sub_path = relative_path[len(prefix) + 1:]
+        else:
+            sub_path = relative_path
+        if hasattr(spec, 'check_file'):
+            decision = spec.check_file(sub_path).include
+            if decision is not None:
+                ignored = bool(decision)
+        elif spec.match_file(sub_path):
+            ignored = True
+    return ignored
 
 def load_ignore_specs(
         path: str = '.',
@@ -146,11 +218,7 @@ def load_ignore_specs(
         tree_and_content_ignore_list.extend(cli_ignore_patterns)
 
     if use_gitignore:
-        gitignore_path = os.path.join(path, '.gitignore')
-        if os.path.exists(gitignore_path):
-            logging.debug('Loading .gitignore from path: %s', gitignore_path)
-            with open(gitignore_path, 'r', encoding='utf-8') as f:
-                gitignore_spec = pathspec.PathSpec.from_lines('gitwildmatch', f)
+        gitignore_spec = _load_directory_gitignore(path)
 
     tree_and_content_ignore_spec = pathspec.PathSpec.from_lines(
         'gitwildmatch', tree_and_content_ignore_list
@@ -186,7 +254,8 @@ def should_ignore_file(
     relative_path: str,
     gitignore_spec: Optional[PathSpec],
     content_ignore_spec: Optional[PathSpec],
-    tree_and_content_ignore_spec: Optional[PathSpec]
+    tree_and_content_ignore_spec: Optional[PathSpec],
+    gitignore_specs: Optional[List[Tuple[str, PathSpec]]] = None,
 ) -> bool:
     """Check if a file should be ignored based on various ignore specifications.
     
@@ -196,10 +265,12 @@ def should_ignore_file(
         gitignore_spec: PathSpec object for gitignore patterns
         content_ignore_spec: PathSpec object for content ignore patterns
         tree_and_content_ignore_spec: PathSpec object for tree and content ignore patterns
+        gitignore_specs: Optional stacked (prefix, spec) gitignore rules from root to child
         
     Returns:
         bool: True if file should be ignored, False otherwise
     """
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
     relative_path = relative_path.replace(os.sep, '/')
 
     if relative_path.startswith('./'):
@@ -208,12 +279,15 @@ def should_ignore_file(
     if os.path.isdir(file_path):
         relative_path += '/'
 
+    gitignore_match = (
+        _matches_gitignore_specs(relative_path, gitignore_specs)
+        if gitignore_specs is not None
+        else bool(gitignore_spec and gitignore_spec.match_file(relative_path))
+    )
+
     result = (
         is_ignored_path(file_path) or
-        bool(
-            gitignore_spec and
-            gitignore_spec.match_file(relative_path)
-        ) or
+        gitignore_match or
         bool(
             content_ignore_spec and
             content_ignore_spec.match_file(relative_path)
@@ -249,8 +323,9 @@ def save_repo_to_text(
         'maximum_word_count_per_file'
     )
 
+    use_gitignore = _use_gitignore_setting(path)
     tree_structure: str = get_tree_structure(
-        path, gitignore_spec, tree_and_content_ignore_spec
+        path, gitignore_spec, tree_and_content_ignore_spec, use_gitignore=use_gitignore
     )
     logging.debug('Final tree structure to be written: %s', tree_structure)
 
@@ -261,7 +336,8 @@ def save_repo_to_text(
         content_ignore_spec,
         tree_and_content_ignore_spec,
         maximum_word_count_per_file,
-        skip_binary
+        skip_binary,
+        use_gitignore=use_gitignore,
     )
 
     if to_stdout:
@@ -360,6 +436,42 @@ def _read_file_content(file_path: str, skip_binary: bool = False) -> str:
         raise e
 
 
+def _prune_and_collect_dir_specs(
+    root: str,
+    dirs: List[str],
+    rel_root: str,
+    active_specs: List[Tuple[str, PathSpec]],
+    gitignore_spec: Optional[PathSpec],
+    tree_and_content_ignore_spec: Optional[PathSpec],
+    dir_gitignore_specs: Dict[str, List[Tuple[str, PathSpec]]],
+    use_gitignore: bool,
+) -> List[str]:
+    """Prune ignored subdirectories and record stacked .gitignore specs for kept ones."""
+    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    kept_dirs: List[str] = []
+    for dirname in dirs:
+        dir_full_path = os.path.join(root, dirname)
+        dir_rel_path = f'{rel_root}/{dirname}' if rel_root else dirname
+        if should_ignore_file(
+            dir_full_path,
+            dir_rel_path,
+            gitignore_spec,
+            None,
+            tree_and_content_ignore_spec,
+            gitignore_specs=active_specs,
+        ):
+            continue
+        kept_dirs.append(dirname)
+        if not os.path.islink(dir_full_path):
+            child_specs = list(active_specs)
+            if use_gitignore:
+                dir_gitignore = _load_directory_gitignore(dir_full_path)
+                if dir_gitignore is not None:
+                    child_specs.append((dir_rel_path, dir_gitignore))
+            dir_gitignore_specs[dir_rel_path] = child_specs
+    return kept_dirs
+
+
 def generate_output_content(
         path: str,
         tree_structure: str,
@@ -367,7 +479,8 @@ def generate_output_content(
         content_ignore_spec: Optional[PathSpec],
         tree_and_content_ignore_spec: Optional[PathSpec],
         maximum_word_count_per_file: Optional[int] = None,
-        skip_binary: bool = False
+        skip_binary: bool = False,
+        use_gitignore: Optional[bool] = None,
     ) -> List[str]:
     """Generate the output content for the repository, potentially split into segments."""
     # pylint: disable=too-many-arguments
@@ -413,7 +526,30 @@ def generate_output_content(
     _add_chunk_to_output(tree_structure + '\n' + '</directory_structure>\n')
     logging.debug('Tree structure added to output content segment builder')
 
-    for root, _, files in os.walk(path):
+    if use_gitignore is None:
+        use_gitignore = _use_gitignore_setting(path)
+    root_specs: List[Tuple[str, PathSpec]] = (
+        [('', gitignore_spec)] if gitignore_spec is not None else []
+    )
+    dir_gitignore_specs: Dict[str, List[Tuple[str, PathSpec]]] = {'': root_specs}
+
+    for root, dirs, files in os.walk(path):
+        rel_root = os.path.relpath(root, path).replace(os.sep, '/')
+        if rel_root == '.':
+            rel_root = ''
+        active_specs = dir_gitignore_specs.get(rel_root, root_specs)
+
+        dirs[:] = _prune_and_collect_dir_specs(
+            root,
+            dirs,
+            rel_root,
+            active_specs,
+            gitignore_spec,
+            tree_and_content_ignore_spec,
+            dir_gitignore_specs,
+            use_gitignore,
+        )
+
         for filename in files:
             file_path = os.path.join(root, filename)
             relative_path = os.path.relpath(file_path, path)
@@ -423,7 +559,8 @@ def generate_output_content(
                 relative_path,
                 gitignore_spec,
                 content_ignore_spec,
-                tree_and_content_ignore_spec
+                tree_and_content_ignore_spec,
+                gitignore_specs=active_specs,
             ):
                 continue
 
