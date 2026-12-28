@@ -2,7 +2,7 @@
 Core functionality for repo-to-text
 """
 
-import configparser
+import subprocess
 import os
 from typing import Tuple, Optional, List, Dict, Any, NamedTuple
 from datetime import datetime, timezone
@@ -36,7 +36,7 @@ def get_tree_structure(
     if use_gitignore is None:
         use_gitignore = _use_gitignore_setting(path)
     if ignore_case is None:
-        ignore_case = _git_ignore_case(path)
+        ignore_case = _git_ignore_case(path) if use_gitignore else False
     root_specs: List[Tuple[str, PathSpec]] = (
         [('', gitignore_spec)] if gitignore_spec is not None else []
     )
@@ -152,26 +152,29 @@ def _use_gitignore_setting(path: str) -> bool:
     return True
 
 def _git_ignore_case(path: str) -> bool:
-    """Return True if the enclosing repository's .git/config enables core.ignoreCase."""
-    current = os.path.abspath(path)
-    while True:
-        git_dir = os.path.join(current, '.git')
-        config_path = os.path.join(git_dir, 'config')
-        if (
-            os.path.isdir(git_dir)
-            and os.path.isfile(config_path)
-            and not os.path.islink(config_path)
-        ):
-            parser = configparser.ConfigParser()
-            parser.read(config_path, encoding='utf-8')
-            if parser.has_option('core', 'ignorecase'):
-                raw = parser.get('core', 'ignorecase').strip().lower()
-                return raw in {'true', 'yes', '1', 'on'}
+    """Return True if Git reports core.ignoreCase=true for `path` inside a repo."""
+    abs_path = os.path.abspath(path)
+    try:
+        inside = subprocess.run(
+            ['git', '-C', abs_path, 'rev-parse', '--is-inside-work-tree'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip().lower() != 'true':
             return False
-        parent = os.path.dirname(current)
-        if parent == current:
-            return False
-        current = parent
+        result = subprocess.run(
+            ['git', '-C', abs_path, 'config', '--bool', '--get', 'core.ignoreCase'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        logging.debug('Cannot query git core.ignoreCase for %s: %s', path, err)
+        return False
+    return result.returncode == 0 and result.stdout.strip().lower() == 'true'
 
 def _load_directory_gitignore(
     directory: str,
@@ -212,13 +215,16 @@ def _matches_gitignore_specs(
 
 def load_ignore_specs(
         path: str = '.',
-        cli_ignore_patterns: Optional[List[str]] = None
+        cli_ignore_patterns: Optional[List[str]] = None,
+        ignore_case: Optional[bool] = None,
     ) -> Tuple[Optional[PathSpec], Optional[PathSpec], PathSpec]:
     """Load ignore specifications from various sources.
     
     Args:
         path: Base directory path
         cli_ignore_patterns: List of patterns from command line
+        ignore_case: Whether to match .gitignore patterns case-insensitively;
+            when None, queried from Git if .gitignore loading is enabled
         
     Returns:
         Tuple[Optional[PathSpec], Optional[PathSpec], PathSpec]: Tuple of gitignore_spec,
@@ -251,7 +257,9 @@ def load_ignore_specs(
         tree_and_content_ignore_list.extend(cli_ignore_patterns)
 
     if use_gitignore:
-        gitignore_spec = _load_directory_gitignore(path, ignore_case=_git_ignore_case(path))
+        if ignore_case is None:
+            ignore_case = _git_ignore_case(path)
+        gitignore_spec = _load_directory_gitignore(path, ignore_case=ignore_case)
 
     tree_and_content_ignore_spec = pathspec.PathSpec.from_lines(
         'gitwildmatch', tree_and_content_ignore_list
@@ -353,16 +361,16 @@ def save_repo_to_text(
     """Save repository structure and contents to a text file or multiple files."""
     # pylint: disable=too-many-locals
     logging.debug('Starting to save repo structure to text for path: %s', path)
+    use_gitignore = _use_gitignore_setting(path)
+    ignore_case = _git_ignore_case(path) if use_gitignore else False
     gitignore_spec, content_ignore_spec, tree_and_content_ignore_spec = (
-        load_ignore_specs(path, cli_ignore_patterns)
+        load_ignore_specs(path, cli_ignore_patterns, ignore_case=ignore_case)
     )
     additional_specs = load_additional_specs(path)
     maximum_word_count_per_file = additional_specs.get(
         'maximum_word_count_per_file'
     )
 
-    use_gitignore = _use_gitignore_setting(path)
-    ignore_case = _git_ignore_case(path)
     tree_structure: str = get_tree_structure(
         path,
         gitignore_spec,
@@ -576,7 +584,7 @@ def generate_output_content(
     if use_gitignore is None:
         use_gitignore = _use_gitignore_setting(path)
     if ignore_case is None:
-        ignore_case = _git_ignore_case(path)
+        ignore_case = _git_ignore_case(path) if use_gitignore else False
     root_specs: List[Tuple[str, PathSpec]] = (
         [('', gitignore_spec)] if gitignore_spec is not None else []
     )

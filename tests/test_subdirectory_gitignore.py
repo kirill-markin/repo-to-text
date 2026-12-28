@@ -2,13 +2,39 @@
 
 import os
 from pathlib import Path
+import shutil
+import subprocess
 
+import pytest
+
+from repo_to_text.core import core as core_module
 from repo_to_text.core.core import (
     generate_output_content,
     get_tree_structure,
     load_ignore_specs,
     save_repo_to_text,
 )
+
+
+def _split_sections(output: str) -> tuple[str, str]:
+    """Split exported output into directory tree and content sections."""
+    marker = "</directory_structure>"
+    tree_section, content_section = output.split(marker, maxsplit=1)
+    return tree_section, content_section
+
+
+def _git(*args: str, cwd: Path) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _has_path_in_content(content_section: str, rel_posix: str) -> bool:
+    return rel_posix in content_section or rel_posix.replace("/", os.sep) in content_section
 
 
 def _write(base: Path, files: dict[str, str]) -> None:
@@ -205,24 +231,155 @@ def test_subdirectory_gitignore_with_utf8_bom(tmp_path: Path) -> None:
     assert "web/ok.py" in output
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 def test_subdirectory_gitignore_respects_core_ignorecase(tmp_path: Path) -> None:
-    """Pattern matching honours core.ignoreCase from .git/config."""
+    """Pattern matching honours core.ignoreCase from Git configuration."""
+    _git("init", "-q", cwd=tmp_path)
+    _git("config", "core.ignoreCase", "true", cwd=tmp_path)
     _write(
         tmp_path,
         {
-            ".git/config": "[core]\n\tignorecase = true\n",
             "web/.gitignore": ".env\n",
             "web/.ENV": "CASE_SECRET=1\n",
             "web/app.py": "print('ok')\n",
         },
     )
 
-    ci_output = save_repo_to_text(str(tmp_path), to_stdout=True)
-    assert "CASE_SECRET=1" not in ci_output
-    assert "web/.ENV" not in ci_output
-    assert "web/app.py" in ci_output
+    ci_tree, ci_content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/.ENV" not in ci_tree
+    assert not _has_path_in_content(ci_content, "web/.ENV")
+    assert "CASE_SECRET=1" not in ci_content
+    assert "web/app.py" in ci_tree
+    assert _has_path_in_content(ci_content, "web/app.py")
+    assert "print('ok')" in ci_content
 
-    _write(tmp_path, {".git/config": "[core]\n\tignorecase = false\n"})
-    cs_output = save_repo_to_text(str(tmp_path), to_stdout=True)
-    assert "CASE_SECRET=1" in cs_output
-    assert "web/.ENV" in cs_output
+    _git("config", "core.ignoreCase", "false", cwd=tmp_path)
+    cs_tree, cs_content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/.ENV" in cs_tree
+    assert _has_path_in_content(cs_content, "web/.ENV")
+    assert "CASE_SECRET=1" in cs_content
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_repeated_git_config_fetch_entries_do_not_break_export(tmp_path: Path) -> None:
+    """Valid multi-value entries in .git/config do not break exports."""
+    _git("init", "-q", cwd=tmp_path)
+    _git("remote", "add", "origin", "https://example.invalid/repo.git", cwd=tmp_path)
+    _git(
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "+refs/pull/*/head:refs/remotes/origin/pr/*",
+        cwd=tmp_path,
+    )
+    _write(tmp_path, {"hello.txt": "hello\n"})
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "hello.txt" in tree
+    assert _has_path_in_content(content, "hello.txt")
+    assert "hello" in content
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_separate_git_dir_honours_core_ignorecase(tmp_path: Path) -> None:
+    """A repo using --separate-git-dir still honours core.ignoreCase."""
+    metadata = tmp_path / "metadata"
+    demo = tmp_path / "demo"
+    _git("init", "-q", f"--separate-git-dir={metadata}", str(demo), cwd=tmp_path)
+    _git("config", "core.ignoreCase", "true", cwd=demo)
+    _write(
+        demo,
+        {
+            "web/.gitignore": ".env\n",
+            "web/.ENV": "API_KEY=dummy-only\n",
+            "web/app.py": "print('ok')\n",
+        },
+    )
+
+    tree, content = _split_sections(save_repo_to_text(str(demo), to_stdout=True))
+    assert "web/.ENV" not in tree
+    assert not _has_path_in_content(content, "web/.ENV")
+    assert ".ENV" not in content
+    assert "API_KEY=dummy-only" not in content
+    assert "web/app.py" in tree
+    assert _has_path_in_content(content, "web/app.py")
+    assert "print('ok')" in content
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_git_config_inline_comment_honours_core_ignorecase(tmp_path: Path) -> None:
+    """An inline comment on core.ignoreCase in .git/config is handled like Git."""
+    demo = tmp_path / "demo"
+    _git("init", "-q", str(demo), cwd=tmp_path)
+    _write(
+        demo,
+        {
+            ".git/config": (
+                "[core]\n"
+                "\trepositoryformatversion = 0\n"
+                "\tfilemode = false\n"
+                "\tbare = false\n"
+                "\tignorecase = true # macOS\n"
+            ),
+            "web/.gitignore": ".env\n",
+            "web/.ENV": "API_KEY=dummy-only\n",
+            "web/app.py": "print('ok')\n",
+        },
+    )
+
+    tree, content = _split_sections(save_repo_to_text(str(demo), to_stdout=True))
+    assert "web/.ENV" not in tree
+    assert not _has_path_in_content(content, "web/.ENV")
+    assert "API_KEY=dummy-only" not in content
+    assert "web/app.py" in tree
+    assert _has_path_in_content(content, "web/app.py")
+    assert "print('ok')" in content
+
+
+def test_gitignore_disabled_skips_git_config_lookup(tmp_path: Path, monkeypatch) -> None:
+    """Setting gitignore-import-and-ignore: False skips calling git."""
+    _write(
+        tmp_path,
+        {
+            ".repo-to-text-settings.yaml": "gitignore-import-and-ignore: False\n",
+            "web/.gitignore": ".env\n",
+            "web/.env": "VISIBLE_WHEN_DISABLED=1\n",
+        },
+    )
+
+    def fail_subprocess(*_args, **_kwargs):
+        raise AssertionError(
+            "git lookup must be skipped when gitignore-import-and-ignore is False"
+        )
+
+    monkeypatch.setattr(core_module.subprocess, "run", fail_subprocess)
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/.env" in tree
+    assert _has_path_in_content(content, "web/.env")
+    assert "VISIBLE_WHEN_DISABLED=1" in content
+
+
+def test_export_works_without_git_installed(tmp_path: Path, monkeypatch) -> None:
+    """Exports still work and honour .gitignore when git is unavailable."""
+    _write(
+        tmp_path,
+        {
+            "web/.gitignore": ".env\n",
+            "web/.env": "NO_GIT_SECRET=1\n",
+            "web/app.py": "print('ok')\n",
+        },
+    )
+
+    def missing_git(*_args, **_kwargs):
+        raise FileNotFoundError("git not found")
+
+    monkeypatch.setattr(core_module.subprocess, "run", missing_git)
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/.env" not in tree
+    assert not _has_path_in_content(content, "web/.env")
+    assert "NO_GIT_SECRET=1" not in content
+    assert "web/app.py" in tree
+    assert _has_path_in_content(content, "web/app.py")
+    assert "print('ok')" in content
