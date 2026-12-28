@@ -123,3 +123,106 @@ def test_subdirectory_gitignore_respects_disabled_setting(tmp_path: Path) -> Non
 
     assert "VISIBLE_WHEN_DISABLED=1" in output
     assert os.path.join("web", ".env") in output or "web/.env" in output
+
+
+def test_unreadable_gitignore_exits_nonzero_with_empty_stdout(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """An unreadable root or nested .gitignore fails closed without exporting files."""
+    import builtins
+    import sys
+
+    from repo_to_text.cli.cli import main
+
+    _write(
+        tmp_path,
+        {
+            "web/.gitignore": ".env\n",
+            "web/.env": "API_KEY=dummy-only\n",
+        },
+    )
+    real_open = builtins.open
+    target = os.path.normcase(os.path.abspath(tmp_path / "web" / ".gitignore"))
+
+    def failing_open(file, *args, **kwargs):
+        if os.path.normcase(os.path.abspath(str(file))) == target:
+            raise PermissionError("Permission denied")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    monkeypatch.setattr(sys, "argv", ["repo-to-text", str(tmp_path), "--stdout"])
+
+    try:
+        main()
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("Expected SystemExit(1) for unreadable .gitignore")
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+
+
+def test_symlinked_nested_gitignore_is_skipped(tmp_path: Path, monkeypatch) -> None:
+    """A symlinked nested .gitignore is ignored so root exclusions remain in effect."""
+    _write(
+        tmp_path,
+        {
+            ".gitignore": ".env\n",
+            "rules": "!.env\n",
+            "web/.gitignore": "!.env\n",
+            "web/.env": "API_KEY=dummy-only\n",
+            "web/app.py": "print('ok')\n",
+        },
+    )
+    real_islink = os.path.islink
+    symlink_path = os.path.normcase(os.path.abspath(tmp_path / "web" / ".gitignore"))
+    monkeypatch.setattr(
+        os.path,
+        "islink",
+        lambda p: True if os.path.normcase(os.path.abspath(str(p))) == symlink_path else real_islink(p),
+    )
+
+    output = save_repo_to_text(str(tmp_path), to_stdout=True)
+
+    assert "API_KEY=dummy-only" not in output
+    assert "web/.env" not in output
+    assert "web/app.py" in output
+
+
+def test_subdirectory_gitignore_with_utf8_bom(tmp_path: Path) -> None:
+    """A leading UTF-8 BOM in a subdirectory .gitignore does not break the first pattern."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / ".gitignore").write_bytes(b"\xef\xbb\xbf.env\n")
+    (web / ".env").write_text("BOM_SECRET=1\n", encoding="utf-8")
+    (web / "ok.py").write_text("print('ok')\n", encoding="utf-8")
+
+    output = save_repo_to_text(str(tmp_path), to_stdout=True)
+
+    assert "BOM_SECRET=1" not in output
+    assert "web/.env" not in output
+    assert "web/ok.py" in output
+
+
+def test_subdirectory_gitignore_respects_core_ignorecase(tmp_path: Path) -> None:
+    """Pattern matching honours core.ignoreCase from .git/config."""
+    _write(
+        tmp_path,
+        {
+            ".git/config": "[core]\n\tignorecase = true\n",
+            "web/.gitignore": ".env\n",
+            "web/.ENV": "CASE_SECRET=1\n",
+            "web/app.py": "print('ok')\n",
+        },
+    )
+
+    ci_output = save_repo_to_text(str(tmp_path), to_stdout=True)
+    assert "CASE_SECRET=1" not in ci_output
+    assert "web/.ENV" not in ci_output
+    assert "web/app.py" in ci_output
+
+    _write(tmp_path, {".git/config": "[core]\n\tignorecase = false\n"})
+    cs_output = save_repo_to_text(str(tmp_path), to_stdout=True)
+    assert "CASE_SECRET=1" in cs_output
+    assert "web/.ENV" in cs_output

@@ -2,6 +2,7 @@
 Core functionality for repo-to-text
 """
 
+import configparser
 import os
 from typing import Tuple, Optional, List, Dict, Any, NamedTuple
 from datetime import datetime, timezone
@@ -23,7 +24,8 @@ def get_tree_structure(
         path: str = '.',
         gitignore_spec: Optional[PathSpec] = None,
         tree_and_content_ignore_spec: Optional[PathSpec] = None,
-        use_gitignore: Optional[bool] = None
+        use_gitignore: Optional[bool] = None,
+        ignore_case: Optional[bool] = None,
     ) -> str:
     """Generate the tree lines below the root `.` line, without a trailing newline.
 
@@ -33,6 +35,8 @@ def get_tree_structure(
     logging.debug('Generating tree structure for path: %s', path)
     if use_gitignore is None:
         use_gitignore = _use_gitignore_setting(path)
+    if ignore_case is None:
+        ignore_case = _git_ignore_case(path)
     root_specs: List[Tuple[str, PathSpec]] = (
         [('', gitignore_spec)] if gitignore_spec is not None else []
     )
@@ -44,6 +48,7 @@ def get_tree_structure(
         tree_and_content_ignore_spec,
         root_specs,
         use_gitignore,
+        ignore_case,
     )
     return '\n'.join(_render_tree_lines(nodes, ''))
 
@@ -55,6 +60,7 @@ def _build_tree_nodes(
         tree_and_content_ignore_spec: Optional[PathSpec],
         gitignore_specs: List[Tuple[str, PathSpec]],
         use_gitignore: bool,
+        ignore_case: bool = False,
     ) -> List[TreeNode]:
     """Build kept tree nodes for the entries of one directory."""
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
@@ -69,6 +75,7 @@ def _build_tree_nodes(
             None,
             tree_and_content_ignore_spec,
             gitignore_specs=gitignore_specs,
+            ignore_case=ignore_case,
         ):
             continue
 
@@ -85,7 +92,7 @@ def _build_tree_nodes(
                 continue
             child_specs = list(gitignore_specs)
             if use_gitignore:
-                dir_gitignore = _load_directory_gitignore(full_path)
+                dir_gitignore = _load_directory_gitignore(full_path, ignore_case=ignore_case)
                 if dir_gitignore is not None:
                     child_specs.append((relative_path, dir_gitignore))
             children = _build_tree_nodes(
@@ -96,6 +103,7 @@ def _build_tree_nodes(
                 tree_and_content_ignore_spec,
                 child_specs,
                 use_gitignore,
+                ignore_case,
             )
             if children:
                 nodes.append(TreeNode(label, children))
@@ -143,22 +151,45 @@ def _use_gitignore_setting(path: str) -> bool:
         return bool(settings.get('gitignore-import-and-ignore', True))
     return True
 
-def _load_directory_gitignore(directory: str) -> Optional[PathSpec]:
-    """Load a .gitignore file directly inside `directory`, if present."""
+def _git_ignore_case(path: str) -> bool:
+    """Return True if the enclosing repository's .git/config enables core.ignoreCase."""
+    current = os.path.abspath(path)
+    while True:
+        git_dir = os.path.join(current, '.git')
+        config_path = os.path.join(git_dir, 'config')
+        if (
+            os.path.isdir(git_dir)
+            and os.path.isfile(config_path)
+            and not os.path.islink(config_path)
+        ):
+            parser = configparser.ConfigParser()
+            parser.read(config_path, encoding='utf-8')
+            if parser.has_option('core', 'ignorecase'):
+                raw = parser.get('core', 'ignorecase').strip().lower()
+                return raw in {'true', 'yes', '1', 'on'}
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+def _load_directory_gitignore(
+    directory: str,
+    ignore_case: bool = False,
+) -> Optional[PathSpec]:
+    """Load a regular .gitignore file directly inside `directory`, if present."""
     gitignore_path = os.path.join(directory, '.gitignore')
-    if not os.path.isfile(gitignore_path):
+    if os.path.islink(gitignore_path) or not os.path.isfile(gitignore_path):
         return None
     logging.debug('Loading .gitignore from path: %s', gitignore_path)
-    try:
-        with open(gitignore_path, 'r', encoding='utf-8', errors='replace') as f:
-            return pathspec.GitIgnoreSpec.from_lines(f)
-    except OSError as err:
-        logging.warning('Cannot read .gitignore %s: %s', gitignore_path, err)
-        return None
+    with open(gitignore_path, 'r', encoding='utf-8-sig') as f:
+        lines = [line.lower() for line in f] if ignore_case else list(f)
+    return pathspec.GitIgnoreSpec.from_lines(lines)
 
 def _matches_gitignore_specs(
     relative_path: str,
     gitignore_specs: List[Tuple[str, PathSpec]],
+    ignore_case: bool = False,
 ) -> bool:
     """Evaluate stacked (prefix, spec) .gitignore rules from root to child."""
     ignored = False
@@ -169,6 +200,8 @@ def _matches_gitignore_specs(
             sub_path = relative_path[len(prefix) + 1:]
         else:
             sub_path = relative_path
+        if ignore_case:
+            sub_path = sub_path.lower()
         if hasattr(spec, 'check_file'):
             decision = spec.check_file(sub_path).include
             if decision is not None:
@@ -218,7 +251,7 @@ def load_ignore_specs(
         tree_and_content_ignore_list.extend(cli_ignore_patterns)
 
     if use_gitignore:
-        gitignore_spec = _load_directory_gitignore(path)
+        gitignore_spec = _load_directory_gitignore(path, ignore_case=_git_ignore_case(path))
 
     tree_and_content_ignore_spec = pathspec.PathSpec.from_lines(
         'gitwildmatch', tree_and_content_ignore_list
@@ -256,6 +289,7 @@ def should_ignore_file(
     content_ignore_spec: Optional[PathSpec],
     tree_and_content_ignore_spec: Optional[PathSpec],
     gitignore_specs: Optional[List[Tuple[str, PathSpec]]] = None,
+    ignore_case: bool = False,
 ) -> bool:
     """Check if a file should be ignored based on various ignore specifications.
     
@@ -266,6 +300,7 @@ def should_ignore_file(
         content_ignore_spec: PathSpec object for content ignore patterns
         tree_and_content_ignore_spec: PathSpec object for tree and content ignore patterns
         gitignore_specs: Optional stacked (prefix, spec) gitignore rules from root to child
+        ignore_case: Whether to match .gitignore patterns case-insensitively
         
     Returns:
         bool: True if file should be ignored, False otherwise
@@ -280,9 +315,12 @@ def should_ignore_file(
         relative_path += '/'
 
     gitignore_match = (
-        _matches_gitignore_specs(relative_path, gitignore_specs)
+        _matches_gitignore_specs(relative_path, gitignore_specs, ignore_case=ignore_case)
         if gitignore_specs is not None
-        else bool(gitignore_spec and gitignore_spec.match_file(relative_path))
+        else bool(
+            gitignore_spec
+            and gitignore_spec.match_file(relative_path.lower() if ignore_case else relative_path)
+        )
     )
 
     result = (
@@ -324,8 +362,13 @@ def save_repo_to_text(
     )
 
     use_gitignore = _use_gitignore_setting(path)
+    ignore_case = _git_ignore_case(path)
     tree_structure: str = get_tree_structure(
-        path, gitignore_spec, tree_and_content_ignore_spec, use_gitignore=use_gitignore
+        path,
+        gitignore_spec,
+        tree_and_content_ignore_spec,
+        use_gitignore=use_gitignore,
+        ignore_case=ignore_case,
     )
     logging.debug('Final tree structure to be written: %s', tree_structure)
 
@@ -338,6 +381,7 @@ def save_repo_to_text(
         maximum_word_count_per_file,
         skip_binary,
         use_gitignore=use_gitignore,
+        ignore_case=ignore_case,
     )
 
     if to_stdout:
@@ -445,6 +489,7 @@ def _prune_and_collect_dir_specs(
     tree_and_content_ignore_spec: Optional[PathSpec],
     dir_gitignore_specs: Dict[str, List[Tuple[str, PathSpec]]],
     use_gitignore: bool,
+    ignore_case: bool = False,
 ) -> List[str]:
     """Prune ignored subdirectories and record stacked .gitignore specs for kept ones."""
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
@@ -459,13 +504,14 @@ def _prune_and_collect_dir_specs(
             None,
             tree_and_content_ignore_spec,
             gitignore_specs=active_specs,
+            ignore_case=ignore_case,
         ):
             continue
         kept_dirs.append(dirname)
         if not os.path.islink(dir_full_path):
             child_specs = list(active_specs)
             if use_gitignore:
-                dir_gitignore = _load_directory_gitignore(dir_full_path)
+                dir_gitignore = _load_directory_gitignore(dir_full_path, ignore_case=ignore_case)
                 if dir_gitignore is not None:
                     child_specs.append((dir_rel_path, dir_gitignore))
             dir_gitignore_specs[dir_rel_path] = child_specs
@@ -481,6 +527,7 @@ def generate_output_content(
         maximum_word_count_per_file: Optional[int] = None,
         skip_binary: bool = False,
         use_gitignore: Optional[bool] = None,
+        ignore_case: Optional[bool] = None,
     ) -> List[str]:
     """Generate the output content for the repository, potentially split into segments."""
     # pylint: disable=too-many-arguments
@@ -528,6 +575,8 @@ def generate_output_content(
 
     if use_gitignore is None:
         use_gitignore = _use_gitignore_setting(path)
+    if ignore_case is None:
+        ignore_case = _git_ignore_case(path)
     root_specs: List[Tuple[str, PathSpec]] = (
         [('', gitignore_spec)] if gitignore_spec is not None else []
     )
@@ -548,6 +597,7 @@ def generate_output_content(
             tree_and_content_ignore_spec,
             dir_gitignore_specs,
             use_gitignore,
+            ignore_case,
         )
 
         for filename in files:
@@ -561,6 +611,7 @@ def generate_output_content(
                 content_ignore_spec,
                 tree_and_content_ignore_spec,
                 gitignore_specs=active_specs,
+                ignore_case=ignore_case,
             ):
                 continue
 
