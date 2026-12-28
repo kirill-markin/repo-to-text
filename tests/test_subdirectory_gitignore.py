@@ -2,17 +2,21 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 
 import pytest
 
 from repo_to_text.core import core as core_module
+from repo_to_text.core.gitignore import GitIgnoreRuleSet
 from repo_to_text.core.core import (
     generate_output_content,
     get_tree_structure,
     load_ignore_specs,
     save_repo_to_text,
+    should_ignore_file,
 )
 
 
@@ -196,24 +200,36 @@ def test_symlinked_nested_gitignore_is_skipped(tmp_path: Path, monkeypatch) -> N
         {
             ".gitignore": ".env\n",
             "rules": "!.env\n",
-            "web/.gitignore": "!.env\n",
             "web/.env": "API_KEY=dummy-only\n",
             "web/app.py": "print('ok')\n",
         },
     )
-    real_islink = os.path.islink
-    symlink_path = os.path.normcase(os.path.abspath(tmp_path / "web" / ".gitignore"))
-    monkeypatch.setattr(
-        os.path,
-        "islink",
-        lambda p: True if os.path.normcase(os.path.abspath(str(p))) == symlink_path else real_islink(p),
-    )
+    nested_gitignore = tmp_path / "web" / ".gitignore"
+    try:
+        os.symlink("../rules", nested_gitignore)
+    except (AttributeError, NotImplementedError, OSError):
+        nested_gitignore.write_text("!.env\n", encoding="utf-8")
+        real_lstat = os.lstat
+        symlink_path = os.path.normcase(os.path.abspath(nested_gitignore))
 
-    output = save_repo_to_text(str(tmp_path), to_stdout=True)
+        def fake_lstat(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if os.path.normcase(os.path.abspath(str(path))) == symlink_path:
+                return os.stat_result((
+                    stat.S_IFLNK | 0o777,
+                    *result[1:],
+                ))
+            return result
 
-    assert "API_KEY=dummy-only" not in output
-    assert "web/.env" not in output
-    assert "web/app.py" in output
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+
+    assert "web/.env" not in tree
+    assert not _has_path_in_content(content, "web/.env")
+    assert "API_KEY=dummy-only" not in content
+    assert "web/app.py" in tree
+    assert _has_path_in_content(content, "web/app.py")
 
 
 def test_subdirectory_gitignore_with_utf8_bom(tmp_path: Path) -> None:
@@ -383,3 +399,478 @@ def test_export_works_without_git_installed(tmp_path: Path, monkeypatch) -> None
     assert "web/app.py" in tree
     assert _has_path_in_content(content, "web/app.py")
     assert "print('ok')" in content
+
+
+@pytest.mark.parametrize("nested_rules", ["!src/\n", "!*/\n", "!src\n"])
+def test_directory_negation_keeps_parent_file_exclusion(
+    tmp_path: Path, nested_rules: str
+) -> None:
+    """A nested directory negation must not un-ignore a parent-excluded file inside it."""
+    _write(
+        tmp_path,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": nested_rules,
+            "web/src/.env": "API_KEY=dummy-only\n",
+            "web/src/app.py": "hello\n",
+        },
+    )
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/src/.env" not in tree
+    assert not _has_path_in_content(content, "web/src/.env")
+    assert "API_KEY=dummy-only" not in content
+    assert "web/src/app.py" in tree
+    assert _has_path_in_content(content, "web/src/app.py")
+    assert "hello" in content
+
+
+def test_explicit_file_negation_still_overrides_parent_rule(tmp_path: Path) -> None:
+    """An explicit nested file negation still un-ignores that file."""
+    _write(
+        tmp_path,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": "!src/\n!.env\n",
+            "web/src/.env": "API_KEY=dummy-only\n",
+            "web/src/app.py": "hello\n",
+        },
+    )
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/src/.env" in tree
+    assert _has_path_in_content(content, "web/src/.env")
+    assert "API_KEY=dummy-only" in content
+    assert "web/src/app.py" in tree
+    assert _has_path_in_content(content, "web/src/app.py")
+
+
+@pytest.mark.parametrize(
+    "nested_rules",
+    ["build/**\n!build/keep.txt\n", "*\n!*/\n!keep.txt\n"],
+)
+def test_directory_entered_for_nested_file_negation(
+    tmp_path: Path, nested_rules: str
+) -> None:
+    """Directories whose contents are excluded but re-included are still traversed."""
+    _write(
+        tmp_path,
+        {
+            "web/.gitignore": nested_rules,
+            "web/build/keep.txt": "keep\n",
+            "web/build/drop.txt": "drop\n",
+        },
+    )
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/build/keep.txt" in tree
+    assert _has_path_in_content(content, "web/build/keep.txt")
+    assert "keep" in content
+    assert "web/build/drop.txt" not in tree
+    assert not _has_path_in_content(content, "web/build/drop.txt")
+    assert "drop" not in content
+
+
+@pytest.mark.parametrize("rel_gitignore", [".gitignore", "web/.gitignore"])
+def test_lstat_permission_error_on_gitignore_exits_nonzero_with_empty_stdout(
+    tmp_path: Path, monkeypatch, capsys, rel_gitignore: str
+) -> None:
+    """A PermissionError from os.lstat on a .gitignore fails closed without output."""
+    import sys
+
+    from repo_to_text.cli.cli import main
+
+    _write(
+        tmp_path,
+        {
+            rel_gitignore: ".env\n",
+            "web/.env": "API_KEY=dummy-only\n",
+            "web/app.py": "print('ok')\n",
+        },
+    )
+    real_lstat = os.lstat
+    target = os.path.normcase(os.path.abspath(tmp_path / rel_gitignore))
+
+    def failing_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.path.abspath(str(path))) == target:
+            raise PermissionError("Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing_lstat)
+    monkeypatch.setattr(sys, "argv", ["repo-to-text", str(tmp_path), "--stdout"])
+
+    try:
+        main()
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("Expected SystemExit(1) for lstat PermissionError on .gitignore")
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_python_api_should_ignore_file_honours_core_ignorecase(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Direct load_ignore_specs + should_ignore_file honours core.ignoreCase."""
+    _git("init", "-q", cwd=tmp_path)
+    _git("config", "core.ignoreCase", "true", cwd=tmp_path)
+    _write(tmp_path, {".gitignore": ".ENV\n", ".ENV": "API_KEY=dummy-only\n"})
+    monkeypatch.chdir(tmp_path)
+
+    specs = load_ignore_specs(".")
+    assert should_ignore_file(".ENV", ".ENV", *specs) is True
+    assert should_ignore_file(".env", ".env", *specs) is True
+
+    _git("config", "core.ignoreCase", "false", cwd=tmp_path)
+    specs_cs = load_ignore_specs(".")
+    assert should_ignore_file(".ENV", ".ENV", *specs_cs) is True
+    assert should_ignore_file(".env", ".env", *specs_cs) is False
+
+
+def _git_unignored_files(repo: Path) -> set[str]:
+    result = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    return {
+        entry.decode("utf-8")
+        for entry in result.stdout.split(b"\x00")
+        if entry and os.path.basename(entry.decode("utf-8")) != ".gitignore"
+    }
+
+
+def _exported_content_paths(output: str) -> set[str]:
+    return {
+        match.replace(os.sep, "/")
+        for match in re.findall(r'<content full_path="([^"]+)">', output)
+    }
+
+
+_ORACLE_CASES = [
+    pytest.param(
+        False,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": "!src/\n",
+            "web/src/.env": "secret\n",
+            "web/src/app.py": "ok\n",
+        },
+        id="parent-env-child-negate-dir",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": "!*/\n",
+            "web/src/.env": "secret\n",
+            "web/src/app.py": "ok\n",
+        },
+        id="parent-env-child-negate-glob-dir",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": "!src\n",
+            "web/src/.env": "secret\n",
+            "web/src/app.py": "ok\n",
+        },
+        id="parent-env-child-negate-name",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": "!src/\n!.env\n",
+            "web/src/.env": "secret\n",
+            "web/src/app.py": "ok\n",
+        },
+        id="parent-env-child-negate-explicit-file",
+    ),
+    pytest.param(
+        False,
+        {
+            "web/.gitignore": "build/**\n!build/keep.txt\n",
+            "web/build/keep.txt": "keep\n",
+            "web/build/drop.txt": "drop\n",
+            "web/build/sub/deep.txt": "deep\n",
+        },
+        id="globstar-dir-contents-negate-file",
+    ),
+    pytest.param(
+        False,
+        {
+            "web/.gitignore": "*\n!*/\n!keep.txt\n",
+            "web/keep.txt": "root-keep\n",
+            "web/drop.txt": "root-drop\n",
+            "web/build/keep.txt": "keep\n",
+            "web/build/drop.txt": "drop\n",
+        },
+        id="star-allow-dirs-allow-file",
+    ),
+    pytest.param(
+        False,
+        {
+            "web/.gitignore": "build/\n!build/keep.txt\n",
+            "web/build/keep.txt": "nope\n",
+            "web/ok.txt": "ok\n",
+        },
+        id="excluded-dir-cannot-reinclude-child",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": "*.log\n",
+            "web/.gitignore": "!src/**\n",
+            "web/root.log": "drop\n",
+            "web/src/app.log": "keep\n",
+            "web/src/app.py": "keep\n",
+        },
+        id="negate-globstar-subpath",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": "a/**/b\n",
+            "a/b": "drop\n",
+            "a/x/b": "drop\n",
+            "a/x/y/b": "drop\n",
+            "a/x/c": "keep\n",
+        },
+        id="inner-globstar",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": "*.tmp\n",
+            "web/.gitignore": "!*.tmp\n",
+            "web/sub/.gitignore": "secret.tmp\n",
+            "web/keep.tmp": "keep\n",
+            "web/sub/keep.tmp": "keep\n",
+            "web/sub/secret.tmp": "drop\n",
+        },
+        id="three-level-stack",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": "/*\n!/*/\n!keep.txt\n",
+            "keep.txt": "keep\n",
+            "drop.txt": "drop\n",
+            "sub/nested.txt": "keep\n",
+        },
+        id="anchored-star-allow-dirs-allow-file",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": "\\#hash\n\\!bang\n[a-c].txt\n[!a-c].log\n[z-a].bad\nspaced   \n",
+            "#hash": "drop\n",
+            "!bang": "drop\n",
+            "a.txt": "drop\n",
+            "d.txt": "keep\n",
+            "a.log": "keep\n",
+            "d.log": "drop\n",
+            "a.bad": "keep\n",
+            "z.bad": "drop\n",
+            "spaced": "drop\n",
+        },
+        id="escapes-char-classes-and-trailing-spaces",
+    ),
+    pytest.param(
+        False,
+        {
+            ".gitignore": "**\\/foo\na/***/c\n[9-0]\n[a-c][z-a]\n[d--e]\n",
+            "a/foo": "drop\n",
+            "a/b/foo": "drop\n",
+            "foo": "keep\n",
+            "a/c": "drop\n",
+            "a/x/y/c": "drop\n",
+            "a/x/d": "keep\n",
+            "9": "drop\n",
+            "az": "drop\n",
+            "cz": "drop\n",
+            "d": "drop\n",
+            "e": "drop\n",
+            "-": "keep\n",
+        },
+        id="escaped-globstar-triple-star-and-reversed-ranges",
+    ),
+    pytest.param(
+        True,
+        {
+            ".gitignore": ".env\n",
+            "web/.gitignore": "!SRC/\n",
+            "web/src/.ENV": "secret\n",
+            "web/src/app.py": "ok\n",
+        },
+        id="ignorecase-parent-env-child-negate-dir",
+    ),
+    pytest.param(
+        True,
+        {
+            ".gitignore": ".ENV\n",
+            "web/.gitignore": "BUILD/**\n!build/KEEP.TXT\n",
+            "web/.env": "drop\n",
+            "web/build/keep.txt": "keep\n",
+            "web/build/drop.txt": "drop\n",
+        },
+        id="ignorecase-globstar-negate-file",
+    ),
+    pytest.param(
+        False,
+        {
+            "web/.gitignore": "build/**\n",
+            "web/build/only_ignored.txt": "drop\n",
+            "web/main.py": "ok\n",
+        },
+        id="globstar-dir-only-ignored-files",
+    ),
+]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize(("ignore_case", "files"), _ORACLE_CASES)
+def test_export_matches_git_ls_files(
+    tmp_path: Path, ignore_case: bool, files: dict[str, str]
+) -> None:
+    """Exported content paths match `git ls-files --others --exclude-standard`."""
+    _git("init", "-q", cwd=tmp_path)
+    _git("config", "core.ignoreCase", "true" if ignore_case else "false", cwd=tmp_path)
+    _write(tmp_path, files)
+
+    expected = _git_unignored_files(tmp_path)
+    output = save_repo_to_text(str(tmp_path), to_stdout=True)
+    actual = _exported_content_paths(output)
+
+    assert actual == expected
+
+
+def test_escaped_trailing_space_pattern_matches_literal_space() -> None:
+    """An escaped trailing space is preserved as a literal character."""
+    spec = GitIgnoreRuleSet.from_gitignore_lines(["kept\\ \n"])
+    assert spec.match_file("kept ") is True
+    assert spec.match_file("kept") is False
+
+
+@pytest.mark.parametrize("rel_gitignore", [".gitignore", "web/.gitignore"])
+def test_non_utf8_gitignore_does_not_crash(tmp_path: Path, rel_gitignore: str) -> None:
+    """Non-UTF-8 bytes in a .gitignore do not crash export."""
+    target = tmp_path / rel_gitignore
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"# \xff\xfe bad bytes\n.env\n")
+    _write(
+        tmp_path,
+        {
+            "web/.env": "SECRET=1\n",
+            "web/ok.txt": "ok\n",
+        },
+    )
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/.env" not in tree
+    assert not _has_path_in_content(content, "web/.env")
+    assert "SECRET=1" not in content
+    assert "web/ok.txt" in tree
+    assert _has_path_in_content(content, "web/ok.txt")
+
+
+def test_bare_cr_in_gitignore_is_not_split_as_newline(tmp_path: Path) -> None:
+    """Bare CR inside a line is preserved; a single trailing CR at EOF is stripped."""
+    (tmp_path / ".gitignore").write_bytes(b"drop.txt\rkeep.txt\r")
+    _write(tmp_path, {"drop.txt": "drop\n", "keep.txt": "keep\n"})
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "drop.txt" in tree
+    assert "keep.txt" in tree
+    assert _has_path_in_content(content, "drop.txt")
+    assert _has_path_in_content(content, "keep.txt")
+
+
+@pytest.mark.parametrize("rel_gitignore", [".gitignore", "web/.gitignore"])
+def test_trailing_bare_cr_at_eof_excludes_file(tmp_path: Path, rel_gitignore: str) -> None:
+    """A single trailing CR at EOF without LF still excludes the target file."""
+    target = tmp_path / rel_gitignore
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b".env\r")
+    _write(tmp_path, {"web/.env": "SECRET=1\n", "web/ok.txt": "ok\n"})
+
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "web/.env" not in tree
+    assert not _has_path_in_content(content, "web/.env")
+    assert "SECRET=1" not in content
+    assert "web/ok.txt" in tree
+    assert _has_path_in_content(content, "web/ok.txt")
+
+
+def test_wildmatch_avoids_catastrophic_backtracking() -> None:
+    """Repeated wildcards do not cause exponential backtracking."""
+    import time
+
+    rs = GitIgnoreRuleSet.from_gitignore_lines(["a*a*a*a*a*a*a*a*a*a*a*a*b"])
+    start = time.monotonic()
+    assert rs.match_file("a" * 40 + "c") is False
+    assert time.monotonic() - start < 0.5
+
+
+def test_gitignore_ruleset_pathspec_contract() -> None:
+    """GitIgnoreRuleSet honours PathSpec `+`, `+=`, and `from_lines` contracts."""
+    from pathspec import PathSpec
+
+    rs1 = GitIgnoreRuleSet.from_gitignore_lines(["*.log"], ignore_case=True)
+    rs2 = GitIgnoreRuleSet.from_gitignore_lines(["*.tmp"])
+    combined = rs1 + rs2
+    assert combined.match_file("APP.LOG") is True
+    assert combined.match_file("cache.tmp") is True
+    assert combined.ignore_case is True
+
+    plain = PathSpec.from_lines("gitwildmatch", ["*.tmp"])
+    assert (plain + rs1).match_file("a.tmp") is True
+    assert (plain + rs1).match_file("APP.LOG") is True
+    plain += rs1
+    assert plain.match_file("APP.LOG") is True
+
+    from_lines = GitIgnoreRuleSet.from_lines("gitwildmatch", ["*.log"])
+    assert from_lines.match_file("a.log") is True
+    assert from_lines.match_file("a.txt") is False
+
+
+def test_char_classes_emit_no_future_warnings() -> None:
+    """Character classes with regex-special pairs emit no FutureWarning."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rs = GitIgnoreRuleSet.from_gitignore_lines(
+            ["[a&&b]", "[a--b]", "[a~~b]", "[a||b]", "[[a]"]
+        )
+        assert rs.match_file("a") is True
+    assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+
+
+def test_ignorecase_folds_ascii_only() -> None:
+    """Case-insensitive matching folds ASCII characters only, like Git."""
+    rs = GitIgnoreRuleSet.from_gitignore_lines([".ENV", "café"], ignore_case=True)
+    assert rs.match_file(".env") is True
+    assert rs.match_file("CAFÉ") is False
+
+
+def test_plain_pathspec_and_stacked_ancestor_checks(tmp_path: Path) -> None:
+    """Plain PathSpec keeps uppercase patterns; stacked specs check ancestors."""
+    from pathspec import PathSpec
+
+    plain = PathSpec.from_lines("gitwildmatch", [".ENV"])
+    assert should_ignore_file(".ENV", ".ENV", plain, None, None, ignore_case=True) is True
+
+    spec = GitIgnoreRuleSet.from_gitignore_lines(["build/"])
+    secret = tmp_path / "build" / "secret.txt"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("x", encoding="utf-8")
+    assert should_ignore_file(
+        str(secret), "build/secret.txt", spec, None, None, gitignore_specs=[("", spec)]
+    ) is True

@@ -4,6 +4,7 @@ Core functionality for repo-to-text
 
 import subprocess
 import os
+import stat
 from typing import Tuple, Optional, List, Dict, Any, NamedTuple
 from datetime import datetime, timezone
 from importlib.machinery import ModuleSpec
@@ -14,6 +15,7 @@ import pathspec
 from pathspec import PathSpec
 
 from ..utils.utils import is_ignored_path
+from .gitignore import GitIgnoreRuleSet
 
 class TreeNode(NamedTuple):
     """One line of the directory tree with the lines nested under it."""
@@ -35,8 +37,7 @@ def get_tree_structure(
     logging.debug('Generating tree structure for path: %s', path)
     if use_gitignore is None:
         use_gitignore = _use_gitignore_setting(path)
-    if ignore_case is None:
-        ignore_case = _git_ignore_case(path) if use_gitignore else False
+    ignore_case = _resolve_ignore_case(path, use_gitignore, gitignore_spec, ignore_case)
     root_specs: List[Tuple[str, PathSpec]] = (
         [('', gitignore_spec)] if gitignore_spec is not None else []
     )
@@ -176,42 +177,86 @@ def _git_ignore_case(path: str) -> bool:
         return False
     return result.returncode == 0 and result.stdout.strip().lower() == 'true'
 
+def _resolve_ignore_case(
+    path: str,
+    use_gitignore: bool,
+    gitignore_spec: Optional[PathSpec],
+    ignore_case: Optional[bool],
+) -> bool:
+    """Resolve effective case-insensitive matching for .gitignore evaluation."""
+    if ignore_case is not None:
+        return ignore_case
+    if not use_gitignore:
+        return False
+    if isinstance(gitignore_spec, GitIgnoreRuleSet):
+        return gitignore_spec.ignore_case
+    return _git_ignore_case(path)
+
 def _load_directory_gitignore(
     directory: str,
     ignore_case: bool = False,
 ) -> Optional[PathSpec]:
     """Load a regular .gitignore file directly inside `directory`, if present."""
     gitignore_path = os.path.join(directory, '.gitignore')
-    if os.path.islink(gitignore_path) or not os.path.isfile(gitignore_path):
+    try:
+        entry_stat = os.lstat(gitignore_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
         return None
     logging.debug('Loading .gitignore from path: %s', gitignore_path)
-    with open(gitignore_path, 'r', encoding='utf-8-sig') as f:
-        lines = [line.lower() for line in f] if ignore_case else list(f)
-    return pathspec.GitIgnoreSpec.from_lines(lines)
+    with open(
+        gitignore_path,
+        'r',
+        encoding='utf-8-sig',
+        errors='surrogateescape',
+        newline='\n',
+    ) as f:
+        return GitIgnoreRuleSet.from_gitignore_lines(f, ignore_case=ignore_case)
+
+def _eval_stacked_entry(
+    clean_path: str,
+    is_dir: bool,
+    gitignore_specs: List[Tuple[str, PathSpec]],
+) -> bool:
+    """Evaluate stacked (prefix, spec) rules for a single entry without ancestor walk."""
+    ignored = False
+    for prefix, spec in gitignore_specs:
+        if prefix:
+            if not clean_path.startswith(prefix + '/'):
+                continue
+            sub_path = clean_path[len(prefix) + 1:]
+        else:
+            sub_path = clean_path
+        if isinstance(spec, GitIgnoreRuleSet):
+            decision = spec.check_entry(sub_path, is_dir=is_dir)
+            if decision is not None:
+                ignored = decision
+            continue
+        candidate = f'{sub_path}/' if is_dir else sub_path
+        if hasattr(spec, 'check_file'):
+            decision = spec.check_file(candidate).include
+            if decision is not None:
+                ignored = bool(decision)
+        elif spec.match_file(candidate):
+            ignored = True
+    return ignored
 
 def _matches_gitignore_specs(
     relative_path: str,
     gitignore_specs: List[Tuple[str, PathSpec]],
-    ignore_case: bool = False,
 ) -> bool:
-    """Evaluate stacked (prefix, spec) .gitignore rules from root to child."""
-    ignored = False
-    for prefix, spec in gitignore_specs:
-        if prefix:
-            if not relative_path.startswith(prefix + '/'):
-                continue
-            sub_path = relative_path[len(prefix) + 1:]
-        else:
-            sub_path = relative_path
-        if ignore_case:
-            sub_path = sub_path.lower()
-        if hasattr(spec, 'check_file'):
-            decision = spec.check_file(sub_path).include
-            if decision is not None:
-                ignored = bool(decision)
-        elif spec.match_file(sub_path):
-            ignored = True
-    return ignored
+    """Evaluate stacked .gitignore rules, respecting excluded ancestor directories."""
+    is_dir = relative_path.endswith('/')
+    clean_path = relative_path.rstrip('/')
+    if not clean_path:
+        return False
+    slash = clean_path.find('/')
+    while slash != -1:
+        if _eval_stacked_entry(clean_path[:slash], True, gitignore_specs):
+            return True
+        slash = clean_path.find('/', slash + 1)
+    return _eval_stacked_entry(clean_path, is_dir, gitignore_specs)
 
 def load_ignore_specs(
         path: str = '.',
@@ -314,22 +359,25 @@ def should_ignore_file(
         bool: True if file should be ignored, False otherwise
     """
     # pylint: disable=too-many-arguments,too-many-positional-arguments
+    del ignore_case
     relative_path = relative_path.replace(os.sep, '/')
 
     if relative_path.startswith('./'):
         relative_path = relative_path[2:]
 
-    if os.path.isdir(file_path):
+    if (
+        not relative_path.endswith('/')
+        and not os.path.islink(file_path)
+        and os.path.isdir(file_path)
+    ):
         relative_path += '/'
 
-    gitignore_match = (
-        _matches_gitignore_specs(relative_path, gitignore_specs, ignore_case=ignore_case)
-        if gitignore_specs is not None
-        else bool(
-            gitignore_spec
-            and gitignore_spec.match_file(relative_path.lower() if ignore_case else relative_path)
-        )
-    )
+    if gitignore_specs is not None:
+        gitignore_match = _matches_gitignore_specs(relative_path, gitignore_specs)
+    elif gitignore_spec is not None:
+        gitignore_match = bool(gitignore_spec.match_file(relative_path))
+    else:
+        gitignore_match = False
 
     result = (
         is_ignored_path(file_path) or
@@ -583,8 +631,7 @@ def generate_output_content(
 
     if use_gitignore is None:
         use_gitignore = _use_gitignore_setting(path)
-    if ignore_case is None:
-        ignore_case = _git_ignore_case(path) if use_gitignore else False
+    ignore_case = _resolve_ignore_case(path, use_gitignore, gitignore_spec, ignore_case)
     root_specs: List[Tuple[str, PathSpec]] = (
         [('', gitignore_spec)] if gitignore_spec is not None else []
     )
