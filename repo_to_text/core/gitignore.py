@@ -294,26 +294,28 @@ def _has_odd_trailing_backslashes(text: str) -> bool:
 class _GitIgnoreRule(NamedTuple):
     """One compiled .gitignore rule."""
 
-    pattern: str
+    pattern: bytes
     include: bool
     dir_only: bool
     anchored: bool
     ignore_case: bool
+    simple: bool
 
-    def matches(self, relative_path: str) -> bool:
-        """Return True if this rule matches `relative_path` (POSIX, no trailing slash)."""
-        if self.anchored:
-            return _wildmatch(
-                self.pattern,
-                relative_path,
-                pathname=True,
-                casefold=self.ignore_case,
-            )
-        basename = relative_path.rsplit('/', 1)[-1]
+    def matches(self, path: bytes, basename: bytes) -> bool:
+        """Git wildcards consume one byte at a time, including in bracket expressions."""
+        target = path if self.anchored else basename
+        if self.simple:
+            if self.ignore_case:
+                target = target.lower()
+            if self.pattern.startswith(b'*'):
+                return target.endswith(self.pattern[1:])
+            return target == self.pattern
+
+        # Latin-1 maps each byte to one character for the string-based state machine.
         return _wildmatch(
-            self.pattern,
-            basename,
-            pathname=False,
+            self.pattern.decode('latin-1'),
+            target.decode('latin-1'),
+            pathname=self.anchored,
             casefold=self.ignore_case,
         )
 
@@ -323,7 +325,8 @@ class _GitIgnoreRule(NamedTuple):
         clean = file.rstrip('/')
         if not clean or (self.dir_only and not is_dir):
             return None
-        return True if self.matches(clean) else None
+        path = clean.encode('utf-8', 'surrogateescape')
+        return True if self.matches(path, path.rpartition(b'/')[2]) else None
 
 
 def _compile_gitignore_rule(raw_line: str, ignore_case: bool) -> Optional[_GitIgnoreRule]:
@@ -348,8 +351,13 @@ def _compile_gitignore_rule(raw_line: str, ignore_case: bool) -> Optional[_GitIg
         line = line[1:]
     if not line:
         return None
+    # A leading star can match any prefix of a basename, but not a path separator.
+    literal = line if anchored else line.removeprefix('*')
+    simple = not any(char in literal for char in '*?[\\')
+    pattern = line.encode('utf-8', 'surrogateescape')
     return _GitIgnoreRule(
-        pattern=line,
+        pattern=pattern.lower() if simple and ignore_case else pattern,
+        simple=simple,
         include=include,
         dir_only=dir_only,
         anchored=anchored,
@@ -363,21 +371,20 @@ def _check_patterns(
     is_dir: bool,
 ) -> Tuple[Optional[bool], Optional[int]]:
     """Evaluate compiled rules (or fallback PathSpec patterns) for one entry."""
-    decision: Optional[bool] = None
-    matched_index: Optional[int] = None
-    for index, rule in enumerate(patterns):
+    path = relative_path.encode('utf-8', 'surrogateescape')
+    basename = path.rpartition(b'/')[2]
+    for index in reversed(range(len(patterns))):
+        rule = patterns[index]
         if isinstance(rule, _GitIgnoreRule):
             if rule.dir_only and not is_dir:
                 continue
-            if rule.matches(relative_path):
-                decision = rule.include
-                matched_index = index
+            if rule.matches(path, basename):
+                return rule.include, index
         elif rule.include is not None:
             candidate = f'{relative_path}/' if is_dir else relative_path
             if rule.match_file(candidate) is not None:
-                decision = rule.include
-                matched_index = index
-    return decision, matched_index
+                return rule.include, index
+    return None, None
 
 
 class _GitIgnoreBackend:

@@ -232,6 +232,34 @@ def test_symlinked_nested_gitignore_is_skipped(tmp_path: Path, monkeypatch) -> N
     assert _has_path_in_content(content, "web/app.py")
 
 
+@pytest.mark.parametrize("symlink", [False, True])
+def test_gitignore_replaced_after_lstat_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink: bool
+) -> None:
+    _write(tmp_path, {".gitignore": ".env\n", "replacement": "!.env\n"})
+    path = tmp_path / ".gitignore"
+    original = os.lstat(path)
+    if symlink:
+        if not hasattr(os, "O_NOFOLLOW"):
+            pytest.skip("No O_NOFOLLOW support")
+        # A link back to the same inode would pass a descriptor identity check.
+        path.rename(tmp_path / "original")
+        path.symlink_to("original")
+    else:
+        (tmp_path / "replacement").replace(path)
+
+    real_lstat = os.lstat
+
+    def stale_lstat(name, *args, **kwargs):
+        if name == str(path):
+            return original
+        return real_lstat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", stale_lstat)
+    with pytest.raises(OSError, match=r"\.gitignore"):
+        load_ignore_specs(str(tmp_path), ignore_case=False)
+
+
 def test_subdirectory_gitignore_with_utf8_bom(tmp_path: Path) -> None:
     """A leading UTF-8 BOM in a subdirectory .gitignore does not break the first pattern."""
     web = tmp_path / "web"
@@ -551,6 +579,59 @@ def _exported_content_paths(output: str) -> set[str]:
     }
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_nested_negation_matches_utf8_bytes(tmp_path: Path) -> None:
+    _git("init", "-q", cwd=tmp_path)
+    _write(
+        tmp_path,
+        {
+            ".gitignore": "*.key\n*.pair\n*.class\n*.literal\n",
+            "web/.gitignore": "!?.key\n!??.pair\n![я].class\n!\\я.literal\n",
+            "web/a.key": "public\n",
+            "web/я.key": "secret\n",
+            "web/я.pair": "public\n",
+            "web/я.class": "secret\n",
+            "web/я.literal": "public\n",
+        },
+    )
+
+    expected = _git_unignored_files(tmp_path)
+    assert expected == {"web/a.key", "web/я.pair", "web/я.literal"}
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert set(re.findall(r"── (web/.*)", tree)) == expected
+    assert _exported_content_paths(content) == expected
+    assert "secret" not in content
+
+
+def test_invalid_bytes_in_rules_and_paths(tmp_path: Path) -> None:
+    # The first byte of я is invalid UTF-8 by itself.
+    (tmp_path / ".gitignore").write_bytes(b"\\\xd1?.key\n[\xd1]?.class\n\xff.raw\n")
+    spec, _, _ = load_ignore_specs(str(tmp_path), ignore_case=False)
+    assert spec.match_file("я.key")
+    assert spec.match_file("я.class")
+    assert spec.match_file("\udcff.raw")
+    assert not spec.match_file("ÿ.raw")
+
+
+def test_walks_check_each_directory_once_per_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path, {".gitignore": "*.log\n", "a/b/c.txt": "ok", "a/b/d.log": "skip"})
+    checked = []
+    check_entry = GitIgnoreRuleSet.check_entry
+
+    def record_entry(self, relative_path: str, is_dir: bool):
+        if is_dir:
+            checked.append(relative_path)
+        return check_entry(self, relative_path, is_dir)
+
+    monkeypatch.setattr(GitIgnoreRuleSet, "check_entry", record_entry)
+    tree, content = _split_sections(save_repo_to_text(str(tmp_path), to_stdout=True))
+    assert "a/b/c.txt" in tree
+    assert _exported_content_paths(content) == {"a/b/c.txt"}
+    assert checked == ["a", "a/b", "a", "a/b"]
+
+
 _ORACLE_CASES = [
     pytest.param(
         False,
@@ -865,7 +946,7 @@ def test_plain_pathspec_and_stacked_ancestor_checks(tmp_path: Path) -> None:
     from pathspec import PathSpec
 
     plain = PathSpec.from_lines("gitwildmatch", [".ENV"])
-    assert should_ignore_file(".ENV", ".ENV", plain, None, None, ignore_case=True) is True
+    assert should_ignore_file(".ENV", ".ENV", plain, None, None) is True
 
     spec = GitIgnoreRuleSet.from_gitignore_lines(["build/"])
     secret = tmp_path / "build" / "secret.txt"

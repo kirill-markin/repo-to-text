@@ -1,9 +1,7 @@
 """Test the CLI module."""
 
 import os
-import tempfile
-import shutil
-from typing import Generator
+from pathlib import Path
 from unittest.mock import patch, MagicMock
 import pytest
 from repo_to_text.cli.cli import (
@@ -11,15 +9,6 @@ from repo_to_text.cli.cli import (
     parse_args,
     main
 )
-
-# pylint: disable=redefined-outer-name
-
-@pytest.fixture
-def temp_dir() -> Generator[str, None, None]:
-    """Create a temporary directory for testing."""
-    temp_path = tempfile.mkdtemp()
-    yield temp_path
-    shutil.rmtree(temp_path)
 
 def test_parse_args_defaults() -> None:
     """Test parsing command line arguments with default values."""
@@ -48,9 +37,8 @@ def test_parse_args_with_values() -> None:
         assert args.output_dir == 'output/path'
         assert args.ignore_patterns == ['*.log', 'temp/']
 
-def test_create_default_settings_file(temp_dir: str) -> None:
-    """Test creation of default settings file."""
-    os.chdir(temp_dir)
+def test_create_default_settings_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
     create_default_settings_file()
 
     settings_file = '.repo-to-text-settings.yaml'
@@ -62,13 +50,12 @@ def test_create_default_settings_file(temp_dir: str) -> None:
         assert 'ignore-tree-and-content:' in content
         assert 'ignore-content:' in content
 
-def test_create_default_settings_file_already_exists(temp_dir: str) -> None:
-    """Test handling of existing settings file."""
-    os.chdir(temp_dir)
-    # Create the file first
+def test_create_default_settings_file_already_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
     create_default_settings_file()
 
-    # Try to create it again
     with pytest.raises(FileExistsError) as exc_info:
         create_default_settings_file()
     assert "already exists" in str(exc_info.value)

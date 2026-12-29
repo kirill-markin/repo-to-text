@@ -45,7 +45,6 @@ def get_tree_structure(
         path,
         '',
         os.listdir(path),
-        gitignore_spec,
         tree_and_content_ignore_spec,
         root_specs,
         use_gitignore,
@@ -57,7 +56,6 @@ def _build_tree_nodes(
         directory: str,
         relative_directory: str,
         names: List[str],
-        gitignore_spec: Optional[PathSpec],
         tree_and_content_ignore_spec: Optional[PathSpec],
         gitignore_specs: List[Tuple[str, PathSpec]],
         use_gitignore: bool,
@@ -69,14 +67,12 @@ def _build_tree_nodes(
     for name in sorted(names, key=lambda entry: (entry.lower(), entry)):
         full_path = os.path.join(directory, name)
         relative_path = f'{relative_directory}/{name}' if relative_directory else name
-        if should_ignore_file(
+        if _should_ignore_entry(
             full_path,
             relative_path,
-            gitignore_spec,
+            gitignore_specs,
             None,
             tree_and_content_ignore_spec,
-            gitignore_specs=gitignore_specs,
-            ignore_case=ignore_case,
         ):
             continue
 
@@ -100,7 +96,6 @@ def _build_tree_nodes(
                 full_path,
                 relative_path,
                 child_names,
-                gitignore_spec,
                 tree_and_content_ignore_spec,
                 child_specs,
                 use_gitignore,
@@ -202,8 +197,14 @@ def _load_directory_gitignore(
         entry_stat = os.lstat(gitignore_path)
     except (FileNotFoundError, NotADirectoryError):
         return None
-    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
+    if not stat.S_ISREG(entry_stat.st_mode):
         return None
+
+    def open_gitignore(path: str, flags: int) -> int:
+        # A symlink or FIFO can replace the regular file after lstat.
+        flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        return os.open(path, flags)
+
     logging.debug('Loading .gitignore from path: %s', gitignore_path)
     with open(
         gitignore_path,
@@ -211,7 +212,11 @@ def _load_directory_gitignore(
         encoding='utf-8-sig',
         errors='surrogateescape',
         newline='\n',
+        opener=open_gitignore,
     ) as f:
+        opened = os.fstat(f.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(entry_stat, opened):
+            raise OSError(f'File changed while opening {gitignore_path}')
         return GitIgnoreRuleSet.from_gitignore_lines(f, ignore_case=ignore_case)
 
 def _eval_stacked_entry(
@@ -342,7 +347,6 @@ def should_ignore_file(
     content_ignore_spec: Optional[PathSpec],
     tree_and_content_ignore_spec: Optional[PathSpec],
     gitignore_specs: Optional[List[Tuple[str, PathSpec]]] = None,
-    ignore_case: bool = False,
 ) -> bool:
     """Check if a file should be ignored based on various ignore specifications.
     
@@ -353,13 +357,24 @@ def should_ignore_file(
         content_ignore_spec: PathSpec object for content ignore patterns
         tree_and_content_ignore_spec: PathSpec object for tree and content ignore patterns
         gitignore_specs: Optional stacked (prefix, spec) gitignore rules from root to child
-        ignore_case: Whether to match .gitignore patterns case-insensitively
         
     Returns:
         bool: True if file should be ignored, False otherwise
     """
     # pylint: disable=too-many-arguments,too-many-positional-arguments
-    del ignore_case
+    relative_path = _entry_path(file_path, relative_path)
+    if gitignore_specs is not None:
+        gitignore_match = _matches_gitignore_specs(relative_path, gitignore_specs)
+    elif gitignore_spec is not None:
+        gitignore_match = bool(gitignore_spec.match_file(relative_path))
+    else:
+        gitignore_match = False
+
+    return gitignore_match or _matches_settings(
+        file_path, relative_path, content_ignore_spec, tree_and_content_ignore_spec
+    )
+
+def _entry_path(file_path: str, relative_path: str) -> str:
     relative_path = relative_path.replace(os.sep, '/')
 
     if relative_path.startswith('./'):
@@ -371,17 +386,29 @@ def should_ignore_file(
         and os.path.isdir(file_path)
     ):
         relative_path += '/'
+    return relative_path
 
-    if gitignore_specs is not None:
-        gitignore_match = _matches_gitignore_specs(relative_path, gitignore_specs)
-    elif gitignore_spec is not None:
-        gitignore_match = bool(gitignore_spec.match_file(relative_path))
-    else:
-        gitignore_match = False
+def _should_ignore_entry(
+    file_path: str,
+    relative_path: str,
+    gitignore_specs: List[Tuple[str, PathSpec]],
+    content_ignore_spec: Optional[PathSpec],
+    tree_and_content_ignore_spec: Optional[PathSpec],
+) -> bool:
+    # Both walks prune ignored directories before visiting their children.
+    entry = _entry_path(file_path, relative_path)
+    return _eval_stacked_entry(
+        entry.rstrip('/'), entry.endswith('/'), gitignore_specs
+    ) or _matches_settings(file_path, entry, content_ignore_spec, tree_and_content_ignore_spec)
 
+def _matches_settings(
+    file_path: str,
+    relative_path: str,
+    content_ignore_spec: Optional[PathSpec],
+    tree_and_content_ignore_spec: Optional[PathSpec],
+) -> bool:
     result = (
         is_ignored_path(file_path) or
-        gitignore_match or
         bool(
             content_ignore_spec and
             content_ignore_spec.match_file(relative_path)
@@ -541,7 +568,6 @@ def _prune_and_collect_dir_specs(
     dirs: List[str],
     rel_root: str,
     active_specs: List[Tuple[str, PathSpec]],
-    gitignore_spec: Optional[PathSpec],
     tree_and_content_ignore_spec: Optional[PathSpec],
     dir_gitignore_specs: Dict[str, List[Tuple[str, PathSpec]]],
     use_gitignore: bool,
@@ -553,14 +579,12 @@ def _prune_and_collect_dir_specs(
     for dirname in dirs:
         dir_full_path = os.path.join(root, dirname)
         dir_rel_path = f'{rel_root}/{dirname}' if rel_root else dirname
-        if should_ignore_file(
+        if _should_ignore_entry(
             dir_full_path,
             dir_rel_path,
-            gitignore_spec,
+            active_specs,
             None,
             tree_and_content_ignore_spec,
-            gitignore_specs=active_specs,
-            ignore_case=ignore_case,
         ):
             continue
         kept_dirs.append(dirname)
@@ -648,7 +672,6 @@ def generate_output_content(
             dirs,
             rel_root,
             active_specs,
-            gitignore_spec,
             tree_and_content_ignore_spec,
             dir_gitignore_specs,
             use_gitignore,
@@ -659,14 +682,12 @@ def generate_output_content(
             file_path = os.path.join(root, filename)
             relative_path = os.path.relpath(file_path, path)
 
-            if should_ignore_file(
+            if _should_ignore_entry(
                 file_path,
                 relative_path,
-                gitignore_spec,
+                active_specs,
                 content_ignore_spec,
                 tree_and_content_ignore_spec,
-                gitignore_specs=active_specs,
-                ignore_case=ignore_case,
             ):
                 continue
 
